@@ -1,6 +1,7 @@
 """Projede hangi doğrulama komutlarının çalıştırılabileceğini bulur ve listeler.
 
 Hiçbir komutu çalıştırmaz, dosya yazmaz; yalnız proje dosyalarına bakar.
+Ayarı olup kurulu olmayan araçları ayrıca listeler, önermez.
 Kullanım: python dogrulama_komutlari.py [proje kökü]   (verilmezse bulunulan klasör)
 """
 from __future__ import annotations
@@ -19,6 +20,11 @@ EN_FAZLA_DERINLIK = 4
 NPM_BETIKLERI = ("typecheck", "type-check", "lint", "test")
 MAKE_HEDEFLERI = ("check", "lint", "test")
 COMPOSER_ANAHTAR = re.compile(r"(test|lint|phpstan|psalm|phpcs|cs|analy[sz]e)", re.I)
+CI_KOMUTU = re.compile(
+    r"(pytest|phpunit|phpstan|phpcs|psalm|pest|ruff|mypy|flake8|eslint|tsc|vitest|jest"
+    r"|(?:npm|pnpm|yarn|bun) (?:run )?(?:test|lint|typecheck|type-check)|composer (?:run-script |run )?test"
+    r"|go (?:test|vet)|cargo (?:test|check|clippy)|make (?:test|lint|check))"
+)
 
 
 @dataclass(frozen=True)
@@ -26,6 +32,7 @@ class Komut:
     dil: str
     komut: str
     neden: str
+    kurulu: bool = True
 
 
 def _klasorler(kok: Path) -> Iterator[tuple[Path, list[str]]]:
@@ -70,6 +77,13 @@ def _herhangi(kok: Path, *adlar: str) -> bool:
     return any((kok / ad).exists() for ad in adlar)
 
 
+def _python_komutu() -> str:
+    for ad in ("python", "python3", "py"):
+        if shutil.which(ad):
+            return ad
+    return "python"
+
+
 def _php(kok: Path) -> list[Komut]:
     sonuc: list[Komut] = []
     if _dosya_var_mi(kok, ".php"):
@@ -88,7 +102,9 @@ def _php(kok: Path) -> list[Komut]:
     for komut, ayarlar in araclar:
         arac = komut.split()[0].rsplit("/", 1)[1]
         if _herhangi(kok, *ayarlar) and not any(arac in k for k in var_olan):
-            sonuc.append(Komut("PHP", komut, "ayar dosyası var"))
+            kurulu = (kok / komut.split()[0]).exists()
+            neden = "ayar dosyası var" if kurulu else "ayar dosyası var ama araç kurulu değil (composer install)"
+            sonuc.append(Komut("PHP", komut, neden, kurulu))
     return sonuc
 
 
@@ -98,7 +114,8 @@ def _python(kok: Path) -> list[Komut]:
     python_var = bool(pyproject) or _herhangi(kok, "setup.py", "requirements.txt") or _dosya_var_mi(kok, ".py")
     if not python_var:
         return []
-    sonuc = [Komut("Python", "python -m py_compile <değişen dosya>", "sözdizimi denetimi, her değişen .py dosyası için")]
+    py = _python_komutu()
+    sonuc = [Komut("Python", f"{py} -m py_compile <değişen dosya>", "sözdizimi denetimi, her değişen .py dosyası için")]
     if "[tool.ruff" in pyproject or _herhangi(kok, "ruff.toml", ".ruff.toml"):
         sonuc.append(Komut("Python", "ruff check .", "ruff ayarı var"))
     if "[tool.mypy" in pyproject or "[mypy" in setup_cfg or _herhangi(kok, "mypy.ini", ".mypy.ini"):
@@ -111,10 +128,10 @@ def _python(kok: Path) -> list[Komut]:
     )
     alt_klasor = None if kokte_pytest else _pytest_klasoru(kok)
     if kokte_pytest:
-        sonuc.append(Komut("Python", "python -m pytest -q", "test klasörü ya da pytest ayarı var"))
+        sonuc.append(Komut("Python", f"{py} -m pytest -q", "test klasörü ya da pytest ayarı var"))
     elif alt_klasor is not None:
         yol = alt_klasor.relative_to(kok).as_posix()
-        sonuc.append(Komut("Python", f"python -m pytest -q {yol}", f"pytest ayarı {yol}/ içinde"))
+        sonuc.append(Komut("Python", f"{py} -m pytest -q {yol}", f"pytest ayarı {yol}/ içinde"))
     return sonuc
 
 
@@ -137,7 +154,45 @@ def _js(kok: Path) -> list[Komut]:
             sonuc.append(Komut("JS/TS", f"{yonetici} run {ad}", "package.json'daki betik"))
     tip_betigi = any(ad in betikler for ad in ("typecheck", "type-check"))
     if (kok / "tsconfig.json").exists() and not tip_betigi:
-        sonuc.append(Komut("JS/TS", "npx tsc --noEmit", "tsconfig.json var"))
+        kurulu = any((kok / "node_modules" / ".bin" / ad).exists() for ad in ("tsc", "tsc.cmd"))
+        neden = "tsconfig.json var" if kurulu else "tsconfig.json var ama typescript kurulu değil (npm install)"
+        sonuc.append(Komut("JS/TS", "node_modules/.bin/tsc --noEmit", neden, kurulu))
+    return sonuc
+
+
+def _ci_satirlari(metin: str) -> Iterator[str]:
+    blok_girinti: int | None = None
+    for satir in metin.splitlines():
+        girinti = len(satir) - len(satir.lstrip())
+        temiz = satir.strip()
+        if blok_girinti is not None:
+            if temiz and girinti > blok_girinti:
+                yield temiz
+                continue
+            blok_girinti = None
+        m = re.match(r"^(?:-\s+)?run:\s*(.*)$", temiz)
+        if m:
+            deger = m.group(1).strip()
+            if deger in ("|", ">", "|-", ">-"):
+                blok_girinti = girinti
+            elif deger:
+                yield deger.strip("'\"")
+            continue
+        if temiz.startswith("- "):
+            yield temiz[2:].strip().strip("'\"")
+
+
+def _ci(kok: Path) -> list[Komut]:
+    dosyalar = sorted((kok / ".github" / "workflows").glob("*.y*ml")) + [kok / ".gitlab-ci.yml"]
+    sonuc: list[Komut] = []
+    gorulen: set[str] = set()
+    for dosya in dosyalar:
+        if not dosya.is_file():
+            continue
+        for komut in _ci_satirlari(_oku(dosya)):
+            if CI_KOMUTU.search(komut) and "install" not in komut and komut not in gorulen:
+                gorulen.add(komut)
+                sonuc.append(Komut("CI", komut, f"CI dosyası: {dosya.relative_to(kok).as_posix()}"))
     return sonuc
 
 
@@ -154,9 +209,17 @@ def _digerleri(kok: Path) -> list[Komut]:
     return sonuc
 
 
-def bul(kok: Path) -> list[Komut]:
+def _hepsi(kok: Path) -> list[Komut]:
     kok = kok.resolve()
-    return _php(kok) + _python(kok) + _js(kok) + _digerleri(kok)
+    return _php(kok) + _python(kok) + _js(kok) + _digerleri(kok) + _ci(kok)
+
+
+def bul(kok: Path) -> list[Komut]:
+    return [k for k in _hepsi(kok) if k.kurulu]
+
+
+def eksikler(kok: Path) -> list[Komut]:
+    return [k for k in _hepsi(kok) if not k.kurulu]
 
 
 def _program_yok_notu(komut: str) -> str:
@@ -168,14 +231,18 @@ def _program_yok_notu(komut: str) -> str:
 
 def rapor(kok: Path) -> str:
     komutlar = bul(kok)
-    if not komutlar:
+    eksik = eksikler(kok)
+    if not komutlar and not eksik:
         return (
             "Test ya da denetim düzeni bulunamadı.\n"
-            "Değişikliği doğrulayan küçük bir smoke check yaz, önce hedefi bozup kırmızı gör, sonra çalıştır."
+            "Dilin yerleşik aracıyla küçük bir test dosyası ekle (smoke check), önce kırmızı yandığını gör, sonra çalıştır."
         )
     satirlar = [f"Doğrulama komutları ({kok.resolve()}):"]
     for k in komutlar:
         satirlar.append(f"- [{k.dil}] {k.komut}  — {k.neden}{_program_yok_notu(k.komut)}")
+    if eksik:
+        satirlar.append("Ayarı var ama kurulu değil (çalıştırma; kurmak bağımlılık işidir, onay ister):")
+        satirlar += [f"- [{k.dil}] {k.komut}  — {k.neden}" for k in eksik]
     satirlar.append("Bu liste öneridir: yalnız değişikliğin dokunduğu dillerin komutlarını çalıştır.")
     return "\n".join(satirlar)
 

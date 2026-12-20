@@ -52,7 +52,15 @@ class DogrulamaKomutlariTesti(unittest.TestCase):
         self.assertIn("composer run-script test", komutlar)
         self.assertIn("composer run-script phpstan", komutlar)
         self.assertNotIn("composer run-script post-install-cmd", komutlar)
-        self.assertIn("vendor/bin/phpcs", komutlar)
+        self.assertNotIn("vendor/bin/phpcs", komutlar)
+        self.assertEqual([k.komut for k in self.m.eksikler(self.kok)], ["vendor/bin/phpcs"])
+
+    def test_kurulu_php_araci_onerilir(self) -> None:
+        self.yaz("a.php", "<?php\n")
+        self.yaz("phpstan.neon", "")
+        self.yaz("vendor/bin/phpstan", "")
+        self.assertIn("vendor/bin/phpstan analyse", self.komutlar())
+        self.assertEqual(self.m.eksikler(self.kok), [])
 
     def test_vendor_ve_node_modules_taranmaz(self) -> None:
         self.yaz("vendor/paket/a.php", "<?php\n")
@@ -83,14 +91,41 @@ class DogrulamaKomutlariTesti(unittest.TestCase):
         self.assertIn("pnpm run test", komutlar)
         self.assertIn("pnpm run lint", komutlar)
         self.assertNotIn("pnpm run dev", komutlar)
-        self.assertIn("npx tsc --noEmit", komutlar)
+        self.assertFalse(any("npx" in k for k in komutlar))
+        self.assertIn("tsc", [k.komut for k in self.m.eksikler(self.kok)][0])
+
+    def test_yerel_tsc_onerilir(self) -> None:
+        self.yaz("tsconfig.json", "{}")
+        self.yaz("node_modules/.bin/tsc", "")
+        self.assertIn("node_modules/.bin/tsc --noEmit", self.komutlar())
+
+    def test_ci_dosyalari_okunur(self) -> None:
+        self.yaz(".github/workflows/ci.yml", "jobs:\n  t:\n    steps:\n      - run: npm ci\n      - run: vendor/bin/phpunit --testdox\n      - name: x\n        run: |\n          ruff check src\n")
+        self.yaz(".gitlab-ci.yml", "test:\n  script:\n    - pip install pytest ruff\n    - python -m pytest -q tests/birim\n")
+        ci = [k.komut for k in self.m.bul(self.kok) if k.dil == "CI"]
+        self.assertIn("vendor/bin/phpunit --testdox", ci)
+        self.assertIn("ruff check src", ci)
+        self.assertIn("python -m pytest -q tests/birim", ci)
+        self.assertNotIn("npm ci", ci)
+        self.assertFalse(any("pip install" in k for k in ci))
+
+    def test_python_yoksa_py_onerilir(self) -> None:
+        self.yaz("a.py", "")
+        eski = self.m.shutil.which
+        self.m.shutil.which = lambda ad: "C:/py.exe" if ad == "py" else None
+        try:
+            komutlar = self.komutlar()
+        finally:
+            self.m.shutil.which = eski
+        self.assertIn("py -m py_compile <değişen dosya>", komutlar)
 
     def test_typecheck_betigi_varsa_tsc_tekrarlanmaz(self) -> None:
         self.yaz("package.json", json.dumps({"scripts": {"typecheck": "tsc --noEmit"}}))
         self.yaz("tsconfig.json", "{}")
+        self.yaz("node_modules/.bin/tsc", "")
         komutlar = self.komutlar()
         self.assertIn("npm run typecheck", komutlar)
-        self.assertNotIn("npx tsc --noEmit", komutlar)
+        self.assertFalse(any("tsc --noEmit" in k and "run" not in k for k in komutlar))
 
     def test_bozuk_package_json_cokertmez(self) -> None:
         self.yaz("package.json", "{bozuk")

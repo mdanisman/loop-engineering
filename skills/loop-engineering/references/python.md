@@ -1,6 +1,6 @@
 # Python kuralları
 
-Değişiklik Python dosyasına dokunuyorsa VERIFY'de bunları da tara. Bulgu varsa BUILD'e dön. Projenin kendi düzeni farklıysa projeninki kazanır.
+Değişiklik Python dosyasına dokunuyorsa VERIFY'de bunları da tara. Kurallar **yalnız değiştirdiğin ya da eklediğin satırlara** uygulanır; dokunmadığın eski kodu bu yüzden yeniden yazma, gördüğünü rapora öneri olarak yaz. Bulgu varsa BUILD'e dön. Projenin kendi düzeni farklıysa projeninki kazanır.
 
 ## Tartışmasız düzeltilecekler
 
